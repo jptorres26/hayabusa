@@ -1080,45 +1080,78 @@ Any hostnames added to the critical_systems.txt file will have all alerts above 
         let rule_encoded =
             check_setting_path(&CURRENT_EXE_PATH.to_path_buf(), "encoded_rules.yml", true).unwrap();
         if rule_encoded.exists() {
+            let rule_encoded = match utils::validate_update_destination(&rule_encoded) {
+                Ok(destination) => destination,
+                Err(_) => {
+                    AlertMessage::alert("Failed to update rules.").ok();
+                    return;
+                }
+            };
+            let config_destination = if !ONE_CONFIG_MAP.is_empty() {
+                match utils::validate_update_destination(
+                    &rule_encoded.with_file_name("rules_config_files.txt"),
+                ) {
+                    Ok(destination) => Some(destination),
+                    Err(_) => {
+                        AlertMessage::alert("Failed to update config file.").ok();
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
             let url = "https://raw.githubusercontent.com/Yamato-Security/hayabusa-encoded-rules/main/encoded_rules.yml";
             match get(url).call() {
                 Ok(mut res) => {
-                    let mut dst = File::create(Path::new("./encoded_rules.yml")).unwrap();
-                    dst.write_all(res.body_mut().read_to_vec().unwrap().as_slice())
-                        .unwrap();
-                    write_color_buffer(
-                        &BufferWriter::stdout(ColorChoice::Always),
-                        get_writable_color(
-                            Some(Color::Rgb(255, 175, 0)),
-                            stored_static.common_options.no_color,
-                        ),
-                        "Rules file encoded_rules.yml updated successfully.",
-                        true,
-                    )
-                    .ok();
+                    let contents = res.body_mut().read_to_vec().unwrap();
+                    match utils::replace_file_atomically(&rule_encoded, &contents) {
+                        Ok(()) => {
+                            write_color_buffer(
+                                &BufferWriter::stdout(ColorChoice::Always),
+                                get_writable_color(
+                                    Some(Color::Rgb(255, 175, 0)),
+                                    stored_static.common_options.no_color,
+                                ),
+                                "Rules file encoded_rules.yml updated successfully.",
+                                true,
+                            )
+                            .ok();
+                        }
+                        Err(_) => {
+                            AlertMessage::alert("Failed to update rules.").ok();
+                        }
+                    }
                 }
                 Err(_) => {
                     AlertMessage::alert("Failed to update rules.").ok();
                 }
             }
 
-            if !ONE_CONFIG_MAP.is_empty() {
+            if let Some(config_destination) = config_destination {
                 let url = "https://raw.githubusercontent.com/Yamato-Security/hayabusa-encoded-rules/refs/heads/main/rules_config_files.txt";
                 match get(url).call() {
                     Ok(mut res) => {
-                        let mut dst = File::create(Path::new("./rules_config_files.txt")).unwrap();
-                        dst.write_all(res.body_mut().read_to_string().unwrap().as_bytes())
-                            .unwrap();
-                        write_color_buffer(
-                            &BufferWriter::stdout(ColorChoice::Always),
-                            get_writable_color(
-                                Some(Color::Rgb(255, 175, 0)),
-                                stored_static.common_options.no_color,
-                            ),
-                            "Config file rules_config_files.txt updated successfully.",
-                            true,
-                        )
-                        .ok();
+                        let contents = res.body_mut().read_to_string().unwrap();
+                        match utils::replace_file_atomically(
+                            &config_destination,
+                            contents.as_bytes(),
+                        ) {
+                            Ok(()) => {
+                                write_color_buffer(
+                                    &BufferWriter::stdout(ColorChoice::Always),
+                                    get_writable_color(
+                                        Some(Color::Rgb(255, 175, 0)),
+                                        stored_static.common_options.no_color,
+                                    ),
+                                    "Config file rules_config_files.txt updated successfully.",
+                                    true,
+                                )
+                                .ok();
+                            }
+                            Err(_) => {
+                                AlertMessage::alert("Failed to update config file.").ok();
+                            }
+                        }
                     }
                     Err(_) => {
                         AlertMessage::alert("Failed to update config file.").ok();
