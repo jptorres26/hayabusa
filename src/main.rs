@@ -27,6 +27,7 @@ use hayabusa::detections::utils::{
     check_setting_path, get_file_size, get_writable_color, output_and_data_stack_for_html,
     output_profile_name,
 };
+use hayabusa::filesystem::{classify_input_entry, InputEntryType};
 use hayabusa::filter::{create_channel_filter, filter_evtx_files};
 use hayabusa::level::LEVEL;
 use hayabusa::options::htmlreport::{self, HtmlReporter};
@@ -1643,8 +1644,8 @@ Any hostnames added to the critical_systems.txt file will have all alerts above 
         }
     }
 
-    /// Recursively collect files under `dir_path` whose extension is one of `target_extensions`,
-    /// skipping hidden files (names starting with a dot).
+    /// Recursively collect regular files under `dir_path` whose extension is one of
+    /// `target_extensions`, skipping links, reparse points, and hidden files.
     fn collect_evtxfiles(
         dir_path: &str,
         target_extensions: &HashSet<String>,
@@ -1679,25 +1680,25 @@ Any hostnames added to the critical_systems.txt file will have all alerts above 
         }
 
         let mut ret = vec![];
-        for entry in entries.unwrap() {
-            if entry.is_err() {
+        for entry in entries.unwrap().flatten() {
+            let Ok(Some(entry_type)) = classify_input_entry(&entry) else {
                 continue;
-            }
-
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                path.to_str().map(|path_str| {
+            };
+            let path = entry.path();
+            if entry_type == InputEntryType::Directory {
+                if let Some(path_str) = path.to_str() {
                     let subdir_ret =
                         Self::collect_evtxfiles(path_str, target_extensions, stored_static);
                     ret.extend(subdir_ret);
-                    Some(())
-                });
-            } else if target_extensions.contains(
-                path.extension()
-                    .unwrap_or_else(|| OsStr::new(""))
-                    .to_str()
-                    .unwrap(),
-            ) && !path
+                }
+            } else if entry_type == InputEntryType::File
+                && target_extensions.contains(
+                    path.extension()
+                        .unwrap_or_else(|| OsStr::new(""))
+                        .to_str()
+                        .unwrap(),
+                )
+                && !path
                 .file_stem()
                 .unwrap_or_else(|| OsStr::new("."))
                 .to_str()
@@ -3488,6 +3489,33 @@ mod tests {
                 });
             assert_eq!(is_contains, &true);
         })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_collect_evtxfiles_rejects_symlinked_entries() {
+        use std::os::unix::fs::symlink;
+
+        let input_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let nested_dir = input_dir.path().join("nested");
+        fs::create_dir(&nested_dir).unwrap();
+        let inside_file = nested_dir.join("inside.evtx");
+        fs::write(&inside_file, b"inside").unwrap();
+        let outside_file = outside_dir.path().join("outside.evtx");
+        fs::write(&outside_file, b"outside").unwrap();
+
+        symlink(&outside_file, input_dir.path().join("linked.evtx")).unwrap();
+        symlink(outside_dir.path(), input_dir.path().join("linked-directory")).unwrap();
+        symlink(input_dir.path(), nested_dir.join("cycle")).unwrap();
+
+        let files = App::collect_evtxfiles(
+            input_dir.path().to_str().unwrap(),
+            &HashSet::from(["evtx".to_string()]),
+            &create_dummy_stored_static(),
+        );
+
+        assert_eq!(files, vec![inside_file]);
     }
 
     #[test]

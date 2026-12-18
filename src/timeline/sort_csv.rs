@@ -9,6 +9,7 @@ use hashbrown::HashSet;
 
 use crate::detections::configs::SortCsvOption;
 use crate::detections::message::AlertMessage;
+use crate::filesystem::{classify_input_entry, InputEntryType};
 
 const TIMESTAMP_COLUMN: &str = "Timestamp";
 const EVTX_FILE_COLUMN: &str = "EvtxFile";
@@ -63,8 +64,8 @@ fn parse_timestamp(value: &str) -> Option<i128> {
     None
 }
 
-/// Gather the CSV files to process: the single `-f` file, or every `*.csv` in the `-d` directory
-/// (sorted by path so a directory scan is deterministic).
+/// Gather the CSV files to process: the single `-f` file, or every regular, non-linked `*.csv`
+/// in the `-d` directory (sorted by path so a directory scan is deterministic).
 fn collect_input_files(opt: &SortCsvOption) -> Vec<PathBuf> {
     if let Some(file) = &opt.filepath {
         return vec![file.clone()];
@@ -84,12 +85,15 @@ fn collect_input_files(opt: &SortCsvOption) -> Vec<PathBuf> {
         }
     };
     let mut files: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| {
-            path.is_file()
-                && path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("csv"))
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            if classify_input_entry(&entry).ok()? != Some(InputEntryType::File) {
+                return None;
+            }
+            let path = entry.path();
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("csv"))
+                .then_some(path)
         })
         .collect();
     files.sort();
@@ -309,6 +313,30 @@ mod tests {
         let mut file = fs::File::create(&path).unwrap();
         file.write_all(contents.as_bytes()).unwrap();
         path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_input_ignores_symlinked_csv_files() {
+        use std::os::unix::fs::symlink;
+
+        let input_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let inside_file = input_dir.path().join("inside.csv");
+        fs::write(&inside_file, "Timestamp\n2021-12-13\n").unwrap();
+        let outside_file = outside_dir.path().join("outside.csv");
+        fs::write(&outside_file, "Timestamp\n2021-12-14\n").unwrap();
+        symlink(&outside_file, input_dir.path().join("linked.csv")).unwrap();
+
+        let opt = SortCsvOption {
+            filepath: None,
+            directory: Some(input_dir.path().to_path_buf()),
+            output: None,
+            clobber: false,
+            common_options: Default::default(),
+        };
+
+        assert_eq!(collect_input_files(&opt), vec![inside_file]);
     }
 
     #[test]
