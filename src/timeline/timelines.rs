@@ -88,6 +88,8 @@ pub struct Timeline {
     pub stats: EventMetrics,
     pub event_search: EventSearch,
     pub extracted_base64_records: Vec<Vec<String>>,
+    pub extracted_base64_output_bytes: usize,
+    pub extracted_base64_error: Option<String>,
     pub config_critical_systems: ConfigCriticalSystems,
 }
 
@@ -107,6 +109,8 @@ impl Timeline {
             stats: statistic,
             event_search: search,
             extracted_base64_records: vec![],
+            extracted_base64_output_bytes: 0,
+            extracted_base64_error: None,
             config_critical_systems,
         }
     }
@@ -132,8 +136,25 @@ impl Timeline {
             self.event_search.search_start(records, stored_static);
         } else if stored_static.extract_base64_flag {
             if let Action::ExtractBase64(opt) = &stored_static.config.action.as_ref().unwrap() {
-                let records = process_evtx_record_infos(records, &opt.time_format_options);
-                self.extracted_base64_records.extend(records);
+                if self.extracted_base64_error.is_none() {
+                    match process_evtx_record_infos(
+                        records,
+                        &opt.time_format_options,
+                        self.extracted_base64_records.len(),
+                        self.extracted_base64_output_bytes,
+                    ) {
+                        Ok(batch) => {
+                            self.extracted_base64_records.extend(batch.records);
+                            self.extracted_base64_output_bytes += batch.output_bytes;
+                        }
+                        Err(err) => {
+                            // Never emit a partial extraction after a resource ceiling is reached.
+                            self.extracted_base64_records.clear();
+                            self.extracted_base64_output_bytes = 0;
+                            self.extracted_base64_error = Some(err.to_string());
+                        }
+                    }
+                }
             }
         } else if let Action::ConfigCriticalSystems(_) =
             &stored_static.config.action.as_ref().unwrap()
@@ -751,14 +772,19 @@ impl Timeline {
     /// Output the strings collected by the extract-base64 command. Output failures are reported
     /// according to the verbose/quiet-errors flags.
     pub fn extract_base64_dsp_msg(&mut self, stored_static: &StoredStatic) {
-        match output_all(
-            self.extracted_base64_records.clone(),
-            stored_static.output_path.as_ref(),
-            stored_static.common_options.no_color,
-        ) {
+        let result = if let Some(err) = &self.extracted_base64_error {
+            Err(format!("Failed to extract base64 records. {err}"))
+        } else {
+            output_all(
+                &mut self.extracted_base64_records,
+                stored_static.output_path.as_ref(),
+                stored_static.common_options.no_color,
+            )
+            .map_err(|err| format!("Failed to output extracted base64 records. {err}"))
+        };
+        match result {
             Ok(_) => {}
-            Err(err) => {
-                let errmsg = format!("Failed to output extracted base64 records. {err}");
+            Err(errmsg) => {
                 if stored_static.verbose_flag {
                     AlertMessage::alert(&errmsg).ok();
                 }

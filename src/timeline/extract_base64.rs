@@ -13,6 +13,7 @@ use encoding_rs::{UTF_8, UTF_16BE, UTF_16LE};
 use infer::Type;
 use regex::Regex;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::string::FromUtf16Error;
@@ -27,6 +28,103 @@ static TOKEN_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\w+/]+").un
 // Matches the <Base64String> placeholder followed by leftover '=' padding so that the padding can
 // be folded into the placeholder.
 static BASE64_PAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<Base64String>(=*)").unwrap());
+
+// Extraction processes attacker-controlled event fields. These ceilings keep one field and the
+// accumulated command output bounded while remaining well above normal Windows event sizes.
+const MAX_SOURCE_FIELD_BYTES: usize = 1024 * 1024;
+const MAX_DECODED_TOKEN_BYTES: usize = 768 * 1024;
+const MAX_UNIQUE_TOKENS_PER_FIELD: usize = 256;
+const MAX_EXTRACTED_RECORDS: usize = 100_000;
+const MAX_EXTRACTED_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
+const OUTPUT_FIXED_OVERHEAD_BYTES: usize = 4096;
+
+/// A resource ceiling reached while extracting attacker-controlled base64 data. The caller treats
+/// this as a command error instead of emitting a partial or silently truncated result.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExtractionError {
+    SourceFieldTooLarge { actual: usize },
+    DecodedTokenTooLarge { actual: usize },
+    TooManyTokens,
+    TooManyRecords,
+    OutputTooLarge,
+}
+
+impl fmt::Display for ExtractionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ExtractionError::SourceFieldTooLarge { actual } => write!(
+                f,
+                "source field is {actual} bytes; the extraction limit is {MAX_SOURCE_FIELD_BYTES} bytes"
+            ),
+            ExtractionError::DecodedTokenTooLarge { actual } => write!(
+                f,
+                "decoded token can be {actual} bytes; the extraction limit is {MAX_DECODED_TOKEN_BYTES} bytes"
+            ),
+            ExtractionError::TooManyTokens => write!(
+                f,
+                "source field contains more than {MAX_UNIQUE_TOKENS_PER_FIELD} unique base64 tokens"
+            ),
+            ExtractionError::TooManyRecords => write!(
+                f,
+                "extraction contains more than {MAX_EXTRACTED_RECORDS} records"
+            ),
+            ExtractionError::OutputTooLarge => write!(
+                f,
+                "extraction output exceeds the {MAX_EXTRACTED_OUTPUT_BYTES}-byte limit"
+            ),
+        }
+    }
+}
+
+impl Error for ExtractionError {}
+
+/// Rows produced by one input batch and the conservative output-byte charge for those rows.
+pub struct ExtractedBase64Batch {
+    pub records: Vec<Vec<String>>,
+    pub output_bytes: usize,
+}
+
+struct ExtractionBudget {
+    records: usize,
+    output_bytes: usize,
+}
+
+impl ExtractionBudget {
+    fn new(records: usize, output_bytes: usize) -> Self {
+        Self {
+            records,
+            output_bytes,
+        }
+    }
+
+    fn charge(&mut self, row: &[String]) -> Result<(), ExtractionError> {
+        if self.records >= MAX_EXTRACTED_RECORDS {
+            return Err(ExtractionError::TooManyRecords);
+        }
+
+        // CSV quoting can at most double field bytes and add surrounding quotes. Charging that
+        // upper bound also bounds retained String data and terminal output rows conservatively.
+        let row_bytes = row.iter().fold(row.len().saturating_add(1), |size, field| {
+            size.saturating_add(field.len().saturating_mul(2).saturating_add(2))
+        });
+        let fixed_overhead = if self.records == 0 {
+            OUTPUT_FIXED_OVERHEAD_BYTES
+        } else {
+            0
+        };
+        let output_bytes = self
+            .output_bytes
+            .saturating_add(fixed_overhead)
+            .saturating_add(row_bytes);
+        if output_bytes > MAX_EXTRACTED_OUTPUT_BYTES {
+            return Err(ExtractionError::OutputTooLarge);
+        }
+
+        self.records += 1;
+        self.output_bytes = output_bytes;
+        Ok(())
+    }
+}
 
 /// Metadata of the event record that a candidate base64 string was extracted from.
 struct EvtxInfo {
@@ -177,7 +275,8 @@ impl Base64Data {
     /// payload was base64-encoded twice), using the same skip heuristics as
     /// create_base64_extracted_record().
     fn is_double_encoding(&self) -> String {
-        for token in tokenize(self.decoded_str().as_str()) {
+        let decoded = self.decoded_str();
+        for token in tokenize(&decoded) {
             if is_base64(token) {
                 if token.len() < 10 || token.chars().all(|c| c.is_alphabetic()) {
                     continue;
@@ -321,12 +420,11 @@ fn extract_payload(data: &Value) -> Vec<(Value, Event)> {
         .collect()
 }
 
-/// Splits a field value into candidate base64 tokens.
-fn tokenize(payload_str: &str) -> Vec<&str> {
+/// Streams candidate base64 tokens from a field value without retaining every occurrence.
+fn tokenize(payload_str: &str) -> impl Iterator<Item = &str> {
     TOKEN_REGEX
         .find_iter(payload_str)
         .map(|mat| mat.as_str())
-        .collect()
 }
 
 // Note: chunks(2) assumes an even byte count; an odd-length slice would panic on chunk[1]. In
@@ -357,88 +455,143 @@ fn create_base64_extracted_record(
     data: &Value,
     event: Event,
     ts_fmt_opt: &TimeFormatOptions,
-) -> Vec<Vec<String>> {
+    budget: &mut ExtractionBudget,
+) -> Result<Vec<Vec<String>>, ExtractionError> {
+    if possible_base64.len() > MAX_SOURCE_FIELD_BYTES {
+        return Err(ExtractionError::SourceFieldTooLarge {
+            actual: possible_base64.len(),
+        });
+    }
+
     let evtx = EvtxInfo::new(data, file.to_string_lossy().to_string(), event, ts_fmt_opt);
     let mut records = Vec::new();
+    let mut seen_tokens = HashSet::new();
+    let mut processed_tokens = 0;
     for token in tokenize(possible_base64) {
-        if is_base64(token) {
-            if token.len() < 10 || token.chars().all(|c| c.is_alphabetic()) {
-                // Skip tokens that are too short or purely alphabetic: they are usually ordinary
-                // words that merely happen to decode as base64.
-                continue;
-            }
-            // is_base64() already verified that one of the two decoders succeeds.
-            let payload = match BASE64_STANDARD_NO_PAD.decode(token) {
-                Ok(payload) => payload,
-                Err(_) => BASE64_STANDARD.decode(token).unwrap(),
-            };
-            let b64 = Base64Data::new(token, &payload);
-            if matches!(b64, Base64Data::Unknown(_)) {
-                continue;
-            }
-            // Replace the token with a placeholder in the original field value, then fold any
-            // trailing '=' padding (which TOKEN_REGEX cannot capture) into the placeholder.
-            let original = possible_base64
-                .replace(b64.base64_str().as_str(), "<Base64String>")
-                .to_string();
-            let no_pad_original = BASE64_PAD.replace_all(original.as_str(), "<Base64String>");
-            // A token directly preceded by '-' is most likely a fragment of a hyphenated string
-            // (e.g. a GUID) rather than standalone base64, so skip it to avoid false positives.
-            if no_pad_original.contains("-<Base64String>") {
-                continue;
-            }
-            let row = vec![
-                evtx.ts.to_string(),
-                evtx.computer.clone(),
-                b64.base64_str(),
-                b64.decoded_str(),
-                no_pad_original.to_string(),
-                b64.len().to_string(),
-                b64.is_binary(),
-                b64.is_double_encoding(),
-                b64.to_string(),
-                b64.file_type(),
-                evtx.event.clone(),
-                evtx.rec_id.clone(),
-                evtx.file_name.clone(),
-            ];
-            records.push(row);
+        // Repeated occurrences have the same decoded value and `replace` already masks every
+        // occurrence, so retaining another row only amplifies memory and output.
+        if !seen_tokens.insert(token) {
+            continue;
         }
+        if token.len() < 10 || token.chars().all(|c| c.is_alphabetic()) {
+            // Skip tokens that are too short or purely alphabetic: they are usually ordinary
+            // words that merely happen to decode as base64.
+            continue;
+        }
+        let decoded_upper_bound = token.len().saturating_add(3) / 4 * 3;
+        if decoded_upper_bound > MAX_DECODED_TOKEN_BYTES {
+            return Err(ExtractionError::DecodedTokenTooLarge {
+                actual: decoded_upper_bound,
+            });
+        }
+        let payload = match BASE64_STANDARD_NO_PAD.decode(token) {
+            Ok(payload) => payload,
+            Err(_) => match BASE64_STANDARD.decode(token) {
+                Ok(payload) => payload,
+                Err(_) => continue,
+            },
+        };
+        if payload.len() > MAX_DECODED_TOKEN_BYTES {
+            return Err(ExtractionError::DecodedTokenTooLarge {
+                actual: payload.len(),
+            });
+        }
+        let b64 = Base64Data::new(token, &payload);
+        if matches!(b64, Base64Data::Unknown(_)) {
+            continue;
+        }
+        // Apply the cap before full-field replacement, including candidates later discarded
+        // as hyphenated false positives, so that path cannot bypass the CPU-work ceiling.
+        if processed_tokens >= MAX_UNIQUE_TOKENS_PER_FIELD {
+            return Err(ExtractionError::TooManyTokens);
+        }
+        processed_tokens += 1;
+        // Replace the token with a placeholder in the original field value, then fold any
+        // trailing '=' padding (which TOKEN_REGEX cannot capture) into the placeholder.
+        let original = possible_base64
+            .replace(b64.base64_str().as_str(), "<Base64String>")
+            .to_string();
+        let no_pad_original = BASE64_PAD.replace_all(original.as_str(), "<Base64String>");
+        // A token directly preceded by '-' is most likely a fragment of a hyphenated string
+        // (e.g. a GUID) rather than standalone base64, so skip it to avoid false positives.
+        if no_pad_original.contains("-<Base64String>") {
+            continue;
+        }
+        let row = vec![
+            evtx.ts.to_string(),
+            evtx.computer.clone(),
+            b64.base64_str(),
+            b64.decoded_str(),
+            no_pad_original.to_string(),
+            b64.len().to_string(),
+            b64.is_binary(),
+            b64.is_double_encoding(),
+            b64.to_string(),
+            b64.file_type(),
+            evtx.event.clone(),
+            evtx.rec_id.clone(),
+            evtx.file_name.clone(),
+        ];
+        budget.charge(&row)?;
+        records.push(row);
     }
-    records
+    Ok(records)
 }
 
-fn process_record(data: &Value, file: &Path, opt: &TimeFormatOptions) -> Vec<Vec<String>> {
+fn process_record_with_budget(
+    data: &Value,
+    file: &Path,
+    opt: &TimeFormatOptions,
+    budget: &mut ExtractionBudget,
+) -> Result<Vec<Vec<String>>, ExtractionError> {
     let mut records = Vec::new();
     let payloads = extract_payload(data);
     for (payload, event) in payloads {
         let possible_base64 = payload.as_str().unwrap_or_default();
-        let extracted = create_base64_extracted_record(file, possible_base64, data, event, opt);
+        let extracted =
+            create_base64_extracted_record(file, possible_base64, data, event, opt, budget)?;
         records.extend(extracted);
     }
-    records
+    Ok(records)
+}
+
+#[cfg(test)]
+fn process_record(
+    data: &Value,
+    file: &Path,
+    opt: &TimeFormatOptions,
+) -> Result<Vec<Vec<String>>, ExtractionError> {
+    let mut budget = ExtractionBudget::new(0, 0);
+    process_record_with_budget(data, file, opt, &mut budget)
 }
 
 /// Called for each batch of loaded event records when the extract-base64 command runs; returns
-/// the base64 rows extracted from the batch.
+/// the base64 rows extracted from the batch. Existing totals carry the command-wide row and output
+/// budgets across batches.
 pub fn process_evtx_record_infos(
     records: &[EvtxRecordInfo],
     opt: &TimeFormatOptions,
-) -> Vec<Vec<String>> {
+    existing_records: usize,
+    existing_output_bytes: usize,
+) -> Result<ExtractedBase64Batch, ExtractionError> {
     let mut all_records = Vec::new();
+    let mut budget = ExtractionBudget::new(existing_records, existing_output_bytes);
     for record in records {
         let file = PathBuf::from(&record.evtx_filepath);
-        let extracted = process_record(&record.record, &file, opt);
+        let extracted = process_record_with_budget(&record.record, &file, opt, &mut budget)?;
         all_records.extend(extracted);
     }
-    all_records
+    Ok(ExtractedBase64Batch {
+        records: all_records,
+        output_bytes: budget.output_bytes.saturating_sub(existing_output_bytes),
+    })
 }
 
 /// Outputs the extracted rows as CSV when an output path is given, otherwise prints the first
 /// four columns as a table on the terminal. In both cases the decoded string of binary payloads
 /// is masked with "(Binary Data)".
 pub fn output_all(
-    all_records: Vec<Vec<String>>,
+    all_records: &mut [Vec<String>],
     out_path: Option<&PathBuf>,
     no_color: bool,
 ) -> Result<(), Box<dyn Error>> {
@@ -471,7 +624,7 @@ pub fn output_all(
             "File Name",
         ];
         wtr.write_record(csv_header)?;
-        for row in all_records.clone().iter_mut() {
+        for row in all_records.iter_mut() {
             // row[6] is the Binary column; row[3] (the decoded string) is not printable then.
             let binary = row[6].as_str();
             if binary == "Y" {
@@ -492,7 +645,7 @@ pub fn output_all(
             .apply_modifier(UTF8_ROUND_CORNERS)
             .set_content_arrangement(ContentArrangement::DynamicFullWidth)
             .set_header(term_header_cells);
-        for row in all_records.clone().iter_mut() {
+        for row in all_records.iter_mut() {
             let binary = row[6].as_str();
             if binary == "Y" {
                 row[3] = "(Binary Data)".to_string();
@@ -590,8 +743,118 @@ mod tests {
                 iso_8601: true,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn repeated_token_occurrences_produce_one_row() {
+        let token = "dGVzdCBjb21tYW5k";
+        let command_line = vec![token; 10_000].join(" ");
+        let data = json!({
+            "Event": {
+                "System": {
+                    "Channel": "Security",
+                    "EventID": 4688,
+                    "TimeCreated_attributes": {"SystemTime": "2021-12-23T00:00:00.000Z"},
+                    "Computer": "HAYABUSA-DESKTOP",
+                    "EventRecordID": 12345
+                },
+                "EventData": {"CommandLine": command_line}
+            }
+        });
+
+        let result = process_record(
+            &data,
+            Path::new("test.evtx"),
+            &TimeFormatOptions {
+                iso_8601: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0][2], token);
+        assert_eq!(result[0][4].matches("<Base64String>").count(), 10_000);
+    }
+
+    #[test]
+    fn too_many_unique_tokens_rejects_before_false_positive_filter() {
+        let command_line = (0..=MAX_UNIQUE_TOKENS_PER_FIELD)
+            .map(|index| {
+                format!(
+                    "-{}",
+                    BASE64_STANDARD.encode(format!("payload-{index:04}"))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let data = json!({
+            "Event": {
+                "System": {
+                    "Channel": "Security",
+                    "EventID": 4688,
+                    "TimeCreated_attributes": {"SystemTime": "2021-12-23T00:00:00.000Z"},
+                    "Computer": "HAYABUSA-DESKTOP",
+                    "EventRecordID": 12345
+                },
+                "EventData": {"CommandLine": command_line}
+            }
+        });
+
+        let result = process_record(
+            &data,
+            Path::new("test.evtx"),
+            &TimeFormatOptions::default(),
+        );
+
+        assert!(matches!(result, Err(ExtractionError::TooManyTokens)));
+    }
+
+    #[test]
+    fn oversized_source_field_is_rejected() {
+        let command_line = "A".repeat(MAX_SOURCE_FIELD_BYTES + 1);
+        let data = json!({
+            "Event": {
+                "System": {
+                    "Channel": "Security",
+                    "EventID": 4688,
+                    "TimeCreated_attributes": {"SystemTime": "2021-12-23T00:00:00.000Z"},
+                    "Computer": "HAYABUSA-DESKTOP",
+                    "EventRecordID": 12345
+                },
+                "EventData": {"CommandLine": command_line}
+            }
+        });
+
+        let result = process_record(
+            &data,
+            Path::new("test.evtx"),
+            &TimeFormatOptions::default(),
+        );
+
+        assert!(matches!(
+            result,
+            Err(ExtractionError::SourceFieldTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn extraction_budget_rejects_cumulative_limits() {
+        let row = vec!["value".to_string(); 13];
+        let mut record_budget = ExtractionBudget::new(MAX_EXTRACTED_RECORDS, 0);
+        assert_eq!(
+            record_budget.charge(&row),
+            Err(ExtractionError::TooManyRecords)
+        );
+
+        let mut output_budget = ExtractionBudget::new(1, MAX_EXTRACTED_OUTPUT_BYTES);
+        assert_eq!(
+            output_budget.charge(&row),
+            Err(ExtractionError::OutputTooLarge)
+        );
     }
 
     /// Builds a record with the given channel/event ID and `EventData`, then runs the extractor.
@@ -619,6 +882,7 @@ mod tests {
                 ..Default::default()
             },
         )
+        .unwrap()
     }
 
     #[test]
