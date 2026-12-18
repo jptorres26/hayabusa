@@ -52,6 +52,7 @@ serde = { version = "1.*", features = ["derive"] }
 serde_derive = "1.*"
 serde_json = { version = "1.0"}
 strum = { version = "0.28.*", features = ["derive"] }
+tempfile = "3"
 termcolor = "*"
 terminal_size = "*"
 tokio = { version = "1", features = ["full"] }
@@ -62,11 +63,6 @@ rust-embed={version = "8.11.0", features = ["include-exclude", "debug-embed"]}
 encoding_rs = "0.8.35"
 uuid = { version = "1", features = ["v4"] }
 winapi = { version = "0.3.9", features = ["wow64apiset"] }
-
-[dev-dependencies]
-# Used by the file-output unit tests to write into a unique per-test temporary
-# directory instead of the repository root, so the tests are safe to run in parallel.
-tempfile = "3"
 
 [profile.dev]
 debug-assertions = false
