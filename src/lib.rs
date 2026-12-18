@@ -1,5 +1,6 @@
 pub mod debug;
 pub mod detections;
+pub mod filesystem;
 pub mod filter;
 pub mod level;
 pub mod notify;
