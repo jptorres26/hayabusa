@@ -1,4 +1,5 @@
 use nested::Nested;
+use std::path::Path;
 use yaml_rust2::Yaml;
 
 use crate::detections::detection::EvtxRecordInfo;
@@ -37,7 +38,12 @@ pub trait LeafMatcher: Downcast + Send + Sync {
 
     /// Initializes the matcher from the rule file. Returns Err with parse error messages when
     /// the rule file format is invalid.
-    fn init(&mut self, key_list: &Nested<String>, select_value: &Yaml) -> Result<(), Vec<String>>;
+    fn init(
+        &mut self,
+        key_list: &Nested<String>,
+        select_value: &Yaml,
+        config_root: &Path,
+    ) -> Result<(), Vec<String>>;
 
     /// Whether this matcher negates its result (i.e. the `neq` modifier is used).
     /// Callers that aggregate multiple values (e.g. multi-valued `EventData.Data`) need this so

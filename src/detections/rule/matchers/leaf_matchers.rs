@@ -1,5 +1,6 @@
 use nested::Nested;
 use regex::Regex;
+use std::path::Path;
 use yaml_rust2::Yaml;
 
 use super::LeafMatcher;
@@ -25,7 +26,12 @@ impl LeafMatcher for MinlengthMatcher {
         key_list.get(1).unwrap() == "min_length"
     }
 
-    fn init(&mut self, key_list: &Nested<String>, select_value: &Yaml) -> Result<(), Vec<String>> {
+    fn init(
+        &mut self,
+        key_list: &Nested<String>,
+        select_value: &Yaml,
+        _config_root: &Path,
+    ) -> Result<(), Vec<String>> {
         let min_length = select_value.as_i64();
         if min_length.is_none() {
             let errmsg = format!(
@@ -68,7 +74,12 @@ impl LeafMatcher for RegexesFileMatcher {
         key_list.get(1).unwrap() == "regexes"
     }
 
-    fn init(&mut self, key_list: &Nested<String>, select_value: &Yaml) -> Result<(), Vec<String>> {
+    fn init(
+        &mut self,
+        key_list: &Nested<String>,
+        select_value: &Yaml,
+        config_root: &Path,
+    ) -> Result<(), Vec<String>> {
         let value = match select_value {
             Yaml::String(_) | Yaml::Integer(_) | Yaml::Real(_) => select_value.as_str(),
             _ => None,
@@ -81,14 +92,11 @@ impl LeafMatcher for RegexesFileMatcher {
             return Err(vec![errmsg]);
         }
 
-        let regexes_strs = match utils::read_txt(value.unwrap()) {
+        let regexes_strs = match utils::read_rule_pattern_file(config_root, value.unwrap()) {
             Ok(v) => v,
             Err(e) => return Err(vec![e]),
         };
-        self.regexes = regexes_strs
-            .iter()
-            .map(|regex_str| Regex::new(regex_str).unwrap())
-            .collect();
+        self.regexes = compile_regexes(&regexes_strs, key_list)?;
 
         Ok(())
     }
@@ -122,7 +130,12 @@ impl LeafMatcher for AllowlistFileMatcher {
         key_list.get(1).unwrap() == "allowlist"
     }
 
-    fn init(&mut self, key_list: &Nested<String>, select_value: &Yaml) -> Result<(), Vec<String>> {
+    fn init(
+        &mut self,
+        key_list: &Nested<String>,
+        select_value: &Yaml,
+        config_root: &Path,
+    ) -> Result<(), Vec<String>> {
         let value = match select_value {
             Yaml::String(s) => Some(s.to_owned()),
             Yaml::Integer(i) => Some(i.to_string()),
@@ -137,14 +150,11 @@ impl LeafMatcher for AllowlistFileMatcher {
             return Err(vec![errmsg]);
         }
 
-        let regexes_strs = match utils::read_txt(&value.unwrap()) {
+        let regexes_strs = match utils::read_rule_pattern_file(config_root, &value.unwrap()) {
             Ok(v) => v,
             Err(e) => return Err(vec![e]),
         };
-        self.regexes = regexes_strs
-            .iter()
-            .map(|regex_str| Regex::new(regex_str).unwrap())
-            .collect();
+        self.regexes = compile_regexes(&regexes_strs, key_list)?;
 
         Ok(())
     }
@@ -154,5 +164,45 @@ impl LeafMatcher for AllowlistFileMatcher {
             Some(s) => !utils::check_allowlist(s, &self.regexes),
             None => true,
         }
+    }
+}
+
+fn compile_regexes(
+    patterns: &Nested<String>,
+    key_list: &Nested<String>,
+) -> Result<Vec<Regex>, Vec<String>> {
+    patterns
+        .iter()
+        .enumerate()
+        .map(|(index, pattern)| {
+            Regex::new(pattern).map_err(|_| {
+                format!(
+                    "Invalid regular expression in rule pattern file at line {}. [key:{}]",
+                    index + 1,
+                    utils::concat_selection_key(key_list)
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| vec![error])
+}
+
+#[cfg(test)]
+mod tests {
+    use nested::Nested;
+
+    #[test]
+    fn invalid_file_regex_returns_parse_error() {
+        let patterns = Nested::from_iter(["[".to_string()]);
+        let keys = Nested::from_iter(["ImagePath".to_string(), "regexes".to_string()]);
+
+        let error = super::compile_regexes(&patterns, &keys).unwrap_err();
+        assert_eq!(
+            error,
+            vec![
+                "Invalid regular expression in rule pattern file at line 1. [key:detection -> selection -> ImagePath -> regexes]"
+                    .to_string()
+            ]
+        );
     }
 }

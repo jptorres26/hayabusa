@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::Path;
 
 use nested::Nested;
 use regex::Regex;
@@ -239,7 +240,12 @@ impl LeafMatcher for DefaultMatcher {
         key_list.get(1).unwrap() == "value"
     }
 
-    fn init(&mut self, key_list: &Nested<String>, select_value: &Yaml) -> Result<(), Vec<String>> {
+    fn init(
+        &mut self,
+        key_list: &Nested<String>,
+        select_value: &Yaml,
+        _config_root: &Path,
+    ) -> Result<(), Vec<String>> {
         let mut tmp_key_list = Nested::<String>::new();
         tmp_key_list.extend(key_list.iter());
         self.key_list = tmp_key_list;
