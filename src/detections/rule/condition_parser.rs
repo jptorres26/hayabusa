@@ -4,8 +4,11 @@ use regex::Regex;
 use self::selectionnodes::{NarySelectionNode, NotSelectionNode, RefSelectionNode, SelectionNode};
 use super::selectionnodes;
 use hashbrown::HashMap;
-use itertools::Itertools;
 use std::{sync::Arc, vec::IntoIter};
+
+const MAX_CONDITION_BYTES: usize = 16 * 1024;
+const MAX_CONDITION_TOKENS: usize = 2048;
+const MAX_CONDITION_NESTING: usize = 64;
 
 lazy_static! {
     // Token patterns tried in order during lexing: "(", ")", a space, and a selection name or
@@ -47,51 +50,89 @@ impl ConditionToken {
         self,
         name_to_node: &HashMap<String, Arc<Box<dyn SelectionNode>>>,
     ) -> Result<Box<dyn SelectionNode>, String> {
-        match self {
-            ConditionToken::SelectionReference(selection_name) => {
-                let selection_node = name_to_node.get(&selection_name);
-                if let Some(select_node) = selection_node {
-                    let selection_node = select_node;
-                    let selection_node = Arc::clone(selection_node);
-                    let ref_node = RefSelectionNode::new(selection_node);
-                    Result::Ok(Box::new(ref_node))
-                } else {
-                    let err_msg = format!("{selection_name} is not defined.");
-                    Result::Err(err_msg)
+        enum ConversionStep {
+            Convert(ConditionToken),
+            FinishAnd(usize),
+            FinishOr(usize),
+            FinishNot,
+        }
+
+        let mut steps = vec![ConversionStep::Convert(self)];
+        let mut converted_nodes: Vec<Box<dyn SelectionNode>> = vec![];
+        while let Some(step) = steps.pop() {
+            match step {
+                ConversionStep::Convert(ConditionToken::SelectionReference(selection_name)) => {
+                    let Some(selection_node) = name_to_node.get(&selection_name) else {
+                        return Result::Err(format!("{selection_name} is not defined."));
+                    };
+                    let ref_node = RefSelectionNode::new(Arc::clone(selection_node));
+                    converted_nodes.push(Box::new(ref_node));
                 }
-            }
-            ConditionToken::ParenthesisContainer(sub_token) => {
-                Result::Ok((*sub_token).into_selection_node(name_to_node)?)
-            }
-            ConditionToken::AndContainer(sub_tokens) => {
-                let mut select_and_node = NarySelectionNode::and();
-                for sub_token in sub_tokens {
-                    let sub_node = sub_token.into_selection_node(name_to_node)?;
-                    select_and_node.child_nodes.push(sub_node);
+                ConversionStep::Convert(ConditionToken::ParenthesisContainer(sub_token)) => {
+                    steps.push(ConversionStep::Convert(*sub_token));
                 }
-                Result::Ok(Box::new(select_and_node))
-            }
-            ConditionToken::OrContainer(sub_tokens) => {
-                let mut select_or_node = NarySelectionNode::or();
-                for sub_token in sub_tokens {
-                    let sub_node = sub_token.into_selection_node(name_to_node)?;
-                    select_or_node.child_nodes.push(sub_node);
+                ConversionStep::Convert(ConditionToken::AndContainer(sub_tokens)) => {
+                    let sub_tokens = sub_tokens.collect::<Vec<_>>();
+                    steps.push(ConversionStep::FinishAnd(sub_tokens.len()));
+                    steps.extend(
+                        sub_tokens
+                            .into_iter()
+                            .rev()
+                            .map(ConversionStep::Convert),
+                    );
                 }
-                Result::Ok(Box::new(select_or_node))
+                ConversionStep::Convert(ConditionToken::OrContainer(sub_tokens)) => {
+                    let sub_tokens = sub_tokens.collect::<Vec<_>>();
+                    steps.push(ConversionStep::FinishOr(sub_tokens.len()));
+                    steps.extend(
+                        sub_tokens
+                            .into_iter()
+                            .rev()
+                            .map(ConversionStep::Convert),
+                    );
+                }
+                ConversionStep::Convert(ConditionToken::NotContainer(sub_token)) => {
+                    steps.push(ConversionStep::FinishNot);
+                    steps.push(ConversionStep::Convert(*sub_token));
+                }
+                ConversionStep::FinishAnd(child_count) => {
+                    let Some(first_child) = converted_nodes.len().checked_sub(child_count) else {
+                        return Result::Err("Unknown error".to_string());
+                    };
+                    let mut select_and_node = NarySelectionNode::and();
+                    select_and_node.child_nodes = converted_nodes.split_off(first_child);
+                    converted_nodes.push(Box::new(select_and_node));
+                }
+                ConversionStep::FinishOr(child_count) => {
+                    let Some(first_child) = converted_nodes.len().checked_sub(child_count) else {
+                        return Result::Err("Unknown error".to_string());
+                    };
+                    let mut select_or_node = NarySelectionNode::or();
+                    select_or_node.child_nodes = converted_nodes.split_off(first_child);
+                    converted_nodes.push(Box::new(select_or_node));
+                }
+                ConversionStep::FinishNot => {
+                    let Some(select_sub_node) = converted_nodes.pop() else {
+                        return Result::Err("Unknown error".to_string());
+                    };
+                    converted_nodes.push(Box::new(NotSelectionNode::new(select_sub_node)));
+                }
+                // Raw lexer tokens should all have been consumed while parsing.
+                ConversionStep::Convert(
+                    ConditionToken::LeftParenthesis
+                    | ConditionToken::RightParenthesis
+                    | ConditionToken::Space
+                    | ConditionToken::Not
+                    | ConditionToken::And
+                    | ConditionToken::Or,
+                ) => return Result::Err("Unknown error".to_string()),
             }
-            ConditionToken::NotContainer(sub_token) => {
-                let select_sub_node = sub_token.into_selection_node(name_to_node)?;
-                let select_not_node = NotSelectionNode::new(select_sub_node);
-                Result::Ok(Box::new(select_not_node))
-            }
-            // The raw lexer tokens below should all have been consumed while parsing, so reaching
-            // them here is an internal error.
-            ConditionToken::LeftParenthesis => Result::Err("Unknown error".to_string()),
-            ConditionToken::RightParenthesis => Result::Err("Unknown error".to_string()),
-            ConditionToken::Space => Result::Err("Unknown error".to_string()),
-            ConditionToken::Not => Result::Err("Unknown error".to_string()),
-            ConditionToken::And => Result::Err("Unknown error".to_string()),
-            ConditionToken::Or => Result::Err("Unknown error".to_string()),
+        }
+
+        if converted_nodes.len() == 1 {
+            Result::Ok(converted_nodes.pop().unwrap())
+        } else {
+            Result::Err("Unknown error".to_string())
         }
     }
 
@@ -132,8 +173,21 @@ impl ConditionCompiler {
         condition_str: &str,
         name_to_node: &HashMap<String, Arc<Box<dyn SelectionNode>>>,
     ) -> Result<Box<dyn SelectionNode>, String> {
+        let result = self.compile_condition_inner(condition_str, name_to_node);
+        if let Result::Err(msg) = result {
+            Result::Err(format!("A condition parse error has occurred. {msg}"))
+        } else {
+            result
+        }
+    }
+
+    fn compile_condition_inner(
+        &self,
+        condition_str: &str,
+        name_to_node: &HashMap<String, Arc<Box<dyn SelectionNode>>>,
+    ) -> Result<Box<dyn SelectionNode>, String> {
         let node_keys: Vec<String> = name_to_node.keys().cloned().collect();
-        let condition_str = Self::convert_condition(condition_str, &node_keys);
+        let condition_str = Self::convert_condition(condition_str, &node_keys)?;
         // The aggregation part after a pipe (e.g. "| count() >= 1") is parsed elsewhere
         // (see aggregation_parser.rs), so strip it here.
         let captured = self::RE_PIPE.captures(condition_str.as_str());
@@ -144,18 +198,17 @@ impl ConditionCompiler {
             condition_str.to_string()
         };
 
-        let result = self.compile_condition_body(&replaced_condition, name_to_node);
-        if let Result::Err(msg) = result {
-            Result::Err(format!("A condition parse error has occurred. {msg}"))
-        } else {
-            result
-        }
+        self.compile_condition_body(&replaced_condition, name_to_node)
     }
 
     /// Expands the Sigma "all of selection*" and "1 of selection*" syntax into plain and/or
     /// expressions over every selection name starting with the given prefix, e.g.
     /// "all of selection*" becomes "(selection1 and selection2 and ...)".
-    pub fn convert_condition(condition_str: &str, node_keys: &[String]) -> String {
+    pub fn convert_condition(
+        condition_str: &str,
+        node_keys: &[String],
+    ) -> Result<String, String> {
+        Self::check_condition_length(condition_str)?;
         let mut converted_str = condition_str.to_string();
         for matched in OF_SELECTION.find_iter(condition_str) {
             let match_str: &str = matched.as_str();
@@ -168,14 +221,61 @@ impl ConditionCompiler {
                 .replace('*', "")
                 .replace("all of ", "")
                 .replace("1 of ", "");
-            let replaced_condition = node_keys
+            let mut replaced_condition = "(".to_string();
+            for node_key in node_keys
                 .iter()
                 .filter(|node_key| node_key.starts_with(target_node_key_prefix.as_str()))
-                .join(sep);
-            converted_str =
-                converted_str.replace(match_str, format!("({replaced_condition})").as_str())
+            {
+                if replaced_condition.len() > 1 {
+                    Self::push_condition_fragment(&mut replaced_condition, sep)?;
+                }
+                Self::push_condition_fragment(&mut replaced_condition, node_key)?;
+            }
+            Self::push_condition_fragment(&mut replaced_condition, ")")?;
+
+            let occurrence_count = converted_str.matches(match_str).count();
+            let converted_len = match_str
+                .len()
+                .checked_mul(occurrence_count)
+                .and_then(|removed_len| converted_str.len().checked_sub(removed_len))
+                .and_then(|retained_len| {
+                    replaced_condition
+                        .len()
+                        .checked_mul(occurrence_count)
+                        .and_then(|added_len| retained_len.checked_add(added_len))
+                })
+                .ok_or_else(Self::condition_length_error)?;
+            if converted_len > MAX_CONDITION_BYTES {
+                return Result::Err(Self::condition_length_error());
+            }
+
+            converted_str = converted_str.replace(match_str, &replaced_condition);
         }
-        converted_str
+        Result::Ok(converted_str)
+    }
+
+    fn check_condition_length(condition_str: &str) -> Result<(), String> {
+        if condition_str.len() > MAX_CONDITION_BYTES {
+            Result::Err(Self::condition_length_error())
+        } else {
+            Result::Ok(())
+        }
+    }
+
+    fn push_condition_fragment(condition: &mut String, fragment: &str) -> Result<(), String> {
+        let new_len = condition
+            .len()
+            .checked_add(fragment.len())
+            .ok_or_else(Self::condition_length_error)?;
+        if new_len > MAX_CONDITION_BYTES {
+            return Result::Err(Self::condition_length_error());
+        }
+        condition.push_str(fragment);
+        Result::Ok(())
+    }
+
+    fn condition_length_error() -> String {
+        format!("Condition exceeds the maximum length of {MAX_CONDITION_BYTES} bytes.")
     }
 
     /// Creates a SelectionNode from the given Condition.
@@ -193,11 +293,47 @@ impl ConditionCompiler {
 
     /// Executes syntactic analysis.
     fn parse(&self, tokens: IntoIter<ConditionToken>) -> Result<ConditionToken, String> {
-        // Analyze sections enclosed in parentheses.
-        let tokens = self.parse_parenthesis(tokens)?;
+        let tokens = tokens.collect::<Vec<_>>();
+        let mut parenthesis_depth = 0;
+        let mut has_unmatched_right = false;
+        for token in &tokens {
+            match token {
+                ConditionToken::LeftParenthesis => parenthesis_depth += 1,
+                ConditionToken::RightParenthesis if parenthesis_depth == 0 => {
+                    has_unmatched_right = true;
+                }
+                ConditionToken::RightParenthesis => parenthesis_depth -= 1,
+                _ => {}
+            }
+        }
+        // Preserve the existing error precedence when both directions are unmatched.
+        if parenthesis_depth != 0 {
+            return Result::Err("')' was expected but not found.".to_string());
+        }
+        if has_unmatched_right {
+            return Result::Err("'(' was expected but not found.".to_string());
+        }
 
-        // Parse And and Or.
-        self.parse_and_or_operator(tokens)
+        // Parse nested sections bottom-up using heap-backed frames instead of recursive calls.
+        let mut parenthesis_frames: Vec<Vec<ConditionToken>> = vec![vec![]];
+        for token in tokens {
+            match token {
+                ConditionToken::LeftParenthesis => parenthesis_frames.push(vec![]),
+                ConditionToken::RightParenthesis => {
+                    let sub_tokens = parenthesis_frames.pop().unwrap();
+                    let parsed_sub_token = self.parse_and_or_operator(sub_tokens)?;
+                    parenthesis_frames
+                        .last_mut()
+                        .unwrap()
+                        .push(ConditionToken::ParenthesisContainer(Box::new(
+                            parsed_sub_token,
+                        )));
+                }
+                token => parenthesis_frames.last_mut().unwrap().push(token),
+            }
+        }
+
+        self.parse_and_or_operator(parenthesis_frames.pop().unwrap())
     }
 
     /// Performs lexical analysis.
@@ -205,6 +341,7 @@ impl ConditionCompiler {
         let mut cur_condition_str = condition_str;
 
         let mut tokens = Vec::new();
+        let mut parenthesis_depth = 0;
         while !cur_condition_str.is_empty() {
             let captured = self::CONDITION_REGEXMAP
                 .iter()
@@ -223,65 +360,30 @@ impl ConditionCompiler {
                 continue;
             }
 
+            match token {
+                ConditionToken::LeftParenthesis => {
+                    parenthesis_depth += 1;
+                    if parenthesis_depth > MAX_CONDITION_NESTING {
+                        return Result::Err(format!(
+                            "Condition nesting exceeds the maximum depth of {MAX_CONDITION_NESTING}."
+                        ));
+                    }
+                }
+                ConditionToken::RightParenthesis => {
+                    parenthesis_depth = parenthesis_depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+            if tokens.len() >= MAX_CONDITION_TOKENS {
+                return Result::Err(format!(
+                    "Condition contains more than {MAX_CONDITION_TOKENS} tokens."
+                ));
+            }
             tokens.push(token);
             cur_condition_str = &cur_condition_str[matched_str.len()..];
         }
 
         Result::Ok(tokens)
-    }
-
-    /// Parses only the parentheses. The returned array contains no LeftParenthesis or
-    /// RightParenthesis tokens; each parenthesized section is recursively parsed and replaced
-    /// with a single ParenthesisContainer token.
-    fn parse_parenthesis(
-        &self,
-        mut tokens: IntoIter<ConditionToken>,
-    ) -> Result<Vec<ConditionToken>, String> {
-        let mut ret = vec![];
-        while let Some(token) = tokens.next() {
-            // First, look for a left parenthesis.
-            let is_left = matches!(token, ConditionToken::LeftParenthesis);
-            if !is_left {
-                ret.push(token);
-                continue;
-            }
-
-            // If a left parenthesis is found, find the corresponding right parenthesis.
-            let mut left_cnt = 1;
-            let mut right_cnt = 0;
-            let mut sub_tokens = vec![];
-            for token in tokens.by_ref() {
-                if let ConditionToken::LeftParenthesis = token {
-                    left_cnt += 1;
-                } else if let ConditionToken::RightParenthesis = token {
-                    right_cnt += 1;
-                }
-                if left_cnt == right_cnt {
-                    break;
-                }
-                sub_tokens.push(token);
-            }
-            // Reaching the end without finding a matching right parenthesis.
-            if left_cnt != right_cnt {
-                return Result::Err("')' was expected but not found.".to_string());
-            }
-
-            // Recursively parse the tokens inside the parentheses.
-            let parsed_sub_token = self.parse(sub_tokens.into_iter())?;
-            let parenthesis_token =
-                ConditionToken::ParenthesisContainer(Box::new(parsed_sub_token));
-            ret.push(parenthesis_token);
-        }
-
-        // If right parentheses remain at this point, there are more right parentheses than left.
-        let is_right_left = ret
-            .iter()
-            .any(|token| matches!(token, ConditionToken::RightParenthesis));
-        if is_right_left {
-            return Result::Err("'(' was expected but not found.".to_string());
-        }
-
-        Result::Ok(ret)
     }
 
     /// Parses AND and OR operators. AND binds tighter than OR: runs of AND-connected operands
@@ -444,13 +546,18 @@ impl ConditionCompiler {
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        ConditionCompiler, MAX_CONDITION_BYTES, MAX_CONDITION_NESTING, MAX_CONDITION_TOKENS,
+    };
     use crate::detections::configs::{
         Action, Config, DfirTimelineOption, OutputOption, StoredStatic,
     };
-    use crate::detections::rule::condition_parser::ConditionCompiler;
     use crate::detections::rule::create_rule;
+    use crate::detections::rule::selectionnodes::{NarySelectionNode, SelectionNode};
     use crate::detections::rule::tests::parse_rule_from_str;
     use crate::detections::{self, utils};
+    use hashbrown::HashMap;
+    use std::sync::Arc;
     use yaml_rust2::YamlLoader;
 
     // Minimal event record shared by most of the tests in this module.
@@ -492,6 +599,16 @@ mod tests {
         assert_eq!(rule_node.init(&create_dummy_stored_static()), Err(errmsgs));
     }
 
+    fn compile_test_condition(condition: &str, selection_name: &str) -> Result<(), String> {
+        let mut name_to_node: HashMap<String, Arc<Box<dyn SelectionNode>>> = HashMap::new();
+        let selection_node: Arc<Box<dyn SelectionNode>> =
+            Arc::new(Box::new(NarySelectionNode::and()));
+        name_to_node.insert(selection_name.to_string(), selection_node);
+        ConditionCompiler::new()
+            .compile_condition(condition, &name_to_node)
+            .map(|_| ())
+    }
+
     fn check_select(rule_str: &str, record_str: &str, expect_select: bool) {
         let mut rule_node = parse_rule_from_str(rule_str);
         let dummy_stored_static = create_dummy_stored_static();
@@ -522,6 +639,79 @@ mod tests {
                 panic!("Failed to parse json record.");
             }
         }
+    }
+
+    #[test]
+    fn test_condition_byte_limit() {
+        let at_limit = "s".repeat(MAX_CONDITION_BYTES);
+        assert_eq!(
+            compile_test_condition(&at_limit, &at_limit),
+            Result::Ok(())
+        );
+
+        let above_limit = "s".repeat(MAX_CONDITION_BYTES + 1);
+        assert_eq!(
+            compile_test_condition(&above_limit, &above_limit),
+            Result::Err(format!(
+                "A condition parse error has occurred. Condition exceeds the maximum length of {MAX_CONDITION_BYTES} bytes."
+            ))
+        );
+    }
+
+    #[test]
+    fn test_condition_expansion_limit() {
+        let oversized_key = format!("selection{}", "s".repeat(MAX_CONDITION_BYTES));
+        assert_eq!(
+            ConditionCompiler::convert_condition("all of selection*", &[oversized_key]),
+            Result::Err(format!(
+                "Condition exceeds the maximum length of {MAX_CONDITION_BYTES} bytes."
+            ))
+        );
+    }
+
+    #[test]
+    fn test_condition_token_limit() {
+        let at_limit = format!(
+            "not selection{}",
+            " or selection".repeat((MAX_CONDITION_TOKENS - 2) / 2)
+        );
+        assert_eq!(
+            compile_test_condition(&at_limit, "selection"),
+            Result::Ok(())
+        );
+
+        let above_limit = format!("{at_limit} or");
+        assert_eq!(
+            compile_test_condition(&above_limit, "selection"),
+            Result::Err(format!(
+                "A condition parse error has occurred. Condition contains more than {MAX_CONDITION_TOKENS} tokens."
+            ))
+        );
+    }
+
+    #[test]
+    fn test_condition_nesting_limit() {
+        let at_limit = format!(
+            "{}selection{}",
+            "(".repeat(MAX_CONDITION_NESTING),
+            ")".repeat(MAX_CONDITION_NESTING)
+        );
+        assert_eq!(
+            compile_test_condition(&at_limit, "selection"),
+            Result::Ok(())
+        );
+
+        let above_limit = format!(
+            "{}selection{}",
+            "(".repeat(MAX_CONDITION_NESTING + 1),
+            ")".repeat(MAX_CONDITION_NESTING + 1)
+        );
+        assert_eq!(
+            compile_test_condition(&above_limit, "selection"),
+            Result::Err(format!(
+                "A condition parse error has occurred. Condition nesting exceeds the maximum depth of {MAX_CONDITION_NESTING}."
+            ))
+        );
     }
 
     #[test]
@@ -1378,7 +1568,7 @@ mod tests {
         let condition = "all of selection*";
 
         let keys = vec!["selection1".to_string(), "selection2".to_string()];
-        let result = ConditionCompiler::convert_condition(condition, &keys);
+        let result = ConditionCompiler::convert_condition(condition, &keys).unwrap();
         let expected = "(selection1 and selection2)".to_string();
         assert_eq!(result, expected);
 
@@ -1387,7 +1577,7 @@ mod tests {
             "selection2".to_string(),
             "selection3".to_string(),
         ];
-        let result = ConditionCompiler::convert_condition(condition, &keys);
+        let result = ConditionCompiler::convert_condition(condition, &keys).unwrap();
         let expected = "(selection1 and selection2 and selection3)".to_string();
         assert_eq!(result, expected);
     }
@@ -1402,7 +1592,7 @@ mod tests {
             "filter1".to_string(),
             "filter2".to_string(),
         ];
-        let result = ConditionCompiler::convert_condition(condition, &keys);
+        let result = ConditionCompiler::convert_condition(condition, &keys).unwrap();
         let expected = "(selection1 and selection2) and (filter1 and filter2)".to_string();
         assert_eq!(result, expected);
     }
@@ -1412,7 +1602,7 @@ mod tests {
         let condition = "1 of selection*";
 
         let keys = vec!["selection1".to_string(), "selection2".to_string()];
-        let result = ConditionCompiler::convert_condition(condition, &keys);
+        let result = ConditionCompiler::convert_condition(condition, &keys).unwrap();
         let expected = "(selection1 or selection2)".to_string();
         assert_eq!(result, expected);
 
@@ -1421,7 +1611,7 @@ mod tests {
             "selection2".to_string(),
             "selection3".to_string(),
         ];
-        let result = ConditionCompiler::convert_condition(condition, &keys);
+        let result = ConditionCompiler::convert_condition(condition, &keys).unwrap();
         let expected = "(selection1 or selection2 or selection3)".to_string();
         assert_eq!(result, expected);
     }
@@ -1435,7 +1625,7 @@ mod tests {
             "filter1".to_string(),
             "filter2".to_string(),
         ];
-        let result = ConditionCompiler::convert_condition(condition, &keys);
+        let result = ConditionCompiler::convert_condition(condition, &keys).unwrap();
         let expected = "(selection1 or selection2) and (filter1 or filter2)".to_string();
         assert_eq!(result, expected);
     }
@@ -1450,7 +1640,7 @@ mod tests {
             "filter1".to_string(),
             "filter2".to_string(),
         ];
-        let result = ConditionCompiler::convert_condition(condition, &keys);
+        let result = ConditionCompiler::convert_condition(condition, &keys).unwrap();
         let expected =
             "(selection1 and selection2) and test1 or test2 or (filter1 or filter2)".to_string();
         assert_eq!(result, expected);
@@ -1460,7 +1650,7 @@ mod tests {
     fn test_convert_condition_not_convert() {
         let condition = "selection1 and selection2";
         let keys = vec!["selection1".to_string(), "selection2".to_string()];
-        let result = ConditionCompiler::convert_condition(condition, &keys);
+        let result = ConditionCompiler::convert_condition(condition, &keys).unwrap();
         assert_eq!(result, condition);
     }
 
