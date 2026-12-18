@@ -2,6 +2,7 @@ use crate::detections::{configs::EventKeyAliasConfig, detection::EvtxRecordInfo,
 use downcast_rs::Downcast;
 use nested::Nested;
 use serde_json::Value;
+use std::path::Path;
 use std::{sync::Arc, vec};
 use yaml_rust2::Yaml;
 
@@ -19,7 +20,7 @@ pub trait SelectionNode: Downcast + Send + Sync {
     /// constructors (e.g. `new`/`and`/`or`) in addition to init(), but those are only meant to
     /// create an instance and should not contain lengthy processing. This keeps the error handling
     /// for rule file parsing consolidated in init().
-    fn init(&mut self) -> Result<(), Vec<String>>;
+    fn init(&mut self, config_root: &Path) -> Result<(), Vec<String>>;
 
     /// Gets the child nodes ("child" in the graph-theory sense).
     fn get_children(&self) -> Vec<&dyn SelectionNode>;
@@ -84,12 +85,12 @@ impl SelectionNode for NarySelectionNode {
         }
     }
 
-    fn init(&mut self) -> Result<(), Vec<String>> {
+    fn init(&mut self, config_root: &Path) -> Result<(), Vec<String>> {
         let err_msgs = self
             .child_nodes
             .iter_mut()
             .map(|child_node| {
-                let res = child_node.init();
+                let res = child_node.init(config_root);
                 if let Err(err) = res { err } else { vec![] }
             })
             .fold(
@@ -146,7 +147,7 @@ impl SelectionNode for NotSelectionNode {
         !self.node.select(event_record, eventkey_alias)
     }
 
-    fn init(&mut self) -> Result<(), Vec<String>> {
+    fn init(&mut self, _config_root: &Path) -> Result<(), Vec<String>> {
         // Nothing to initialize: this node is created when the condition expression is compiled,
         // which happens after all named selections have already been initialized.
         Result::Ok(())
@@ -182,7 +183,7 @@ impl SelectionNode for RefSelectionNode {
         self.selection_node.select(event_record, eventkey_alias)
     }
 
-    fn init(&mut self) -> Result<(), Vec<String>> {
+    fn init(&mut self, _config_root: &Path) -> Result<(), Vec<String>> {
         // Nothing to initialize: the referenced selection is initialized by DetectionNode before
         // the condition expression is compiled.
         Result::Ok(())
@@ -379,7 +380,7 @@ impl SelectionNode for LeafSelectionNode {
             .is_match(event_value, event_record)
     }
 
-    fn init(&mut self) -> Result<(), Vec<String>> {
+    fn init(&mut self, config_root: &Path) -> Result<(), Vec<String>> {
         let matchers = self.get_matchers();
         self.matcher = matchers
             .into_iter()
@@ -405,7 +406,7 @@ impl SelectionNode for LeafSelectionNode {
         self.matcher
             .as_mut()
             .unwrap()
-            .init(&self.key_list, &self.select_value)
+            .init(&self.key_list, &self.select_value, config_root)
     }
 
     fn get_children(&self) -> Vec<&dyn SelectionNode> {

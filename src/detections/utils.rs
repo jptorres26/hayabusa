@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::fs::{File, read_to_string};
 use std::io::prelude::*;
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::str;
 use std::string::String;
 use std::sync::Mutex;
@@ -138,6 +138,116 @@ pub fn read_txt(filename: &str) -> Result<Nested<String>, String> {
     Ok(Nested::from_iter(
         reader.lines().map(|line| line.unwrap_or_default()),
     ))
+}
+
+const MAX_RULE_PATTERN_FILE_BYTES: usize = 1024 * 1024;
+const MAX_RULE_PATTERN_COUNT: usize = 10_000;
+const MAX_RULE_PATTERN_BYTES: usize = 16 * 1024;
+
+/// Reads a rule-supplied regex or allowlist file from the trusted rules-config directory.
+/// Legacy `./rules/config/...` references are interpreted relative to `config_root`, so custom
+/// rules-config directories and the documented default syntax share the same confinement.
+pub fn read_rule_pattern_file(
+    config_root: &Path,
+    filename: &str,
+) -> Result<Nested<String>, String> {
+    let requested_path = Path::new(filename);
+    if requested_path.as_os_str().is_empty()
+        || requested_path.is_absolute()
+        || requested_path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(format!(
+            "Rule pattern file must be relative to the rules config directory. [file:{filename}]"
+        ));
+    }
+
+    let relative_path = requested_path
+        .strip_prefix("./rules/config")
+        .or_else(|_| requested_path.strip_prefix("rules/config"))
+        .unwrap_or(requested_path);
+    if relative_path.as_os_str().is_empty() {
+        return Err(format!(
+            "Rule pattern file must name a file in the rules config directory. [file:{filename}]"
+        ));
+    }
+
+    let embedded_name = relative_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("Invalid rule pattern file name. [file:{filename}]"))?;
+    if let Some(contents) = ONE_CONFIG_MAP.get(embedded_name) {
+        return parse_rule_pattern_lines(filename, contents);
+    }
+
+    let canonical_root = fs::canonicalize(config_root).map_err(|_| {
+        format!(
+            "Cannot open rules config directory. [path:{}]",
+            config_root.display()
+        )
+    })?;
+    let candidate_path = fs::canonicalize(canonical_root.join(relative_path))
+        .map_err(|_| format!("Cannot open rule pattern file. [file:{filename}]"))?;
+    if !candidate_path.starts_with(&canonical_root) {
+        return Err(format!(
+            "Rule pattern file must stay within the rules config directory. [file:{filename}]"
+        ));
+    }
+
+    let metadata = fs::metadata(&candidate_path)
+        .map_err(|_| format!("Cannot inspect rule pattern file. [file:{filename}]"))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "Rule pattern path is not a file. [file:{filename}]"
+        ));
+    }
+    if metadata.len() > MAX_RULE_PATTERN_FILE_BYTES as u64 {
+        return Err(format!(
+            "Rule pattern file exceeds the {} byte limit. [file:{filename}]",
+            MAX_RULE_PATTERN_FILE_BYTES
+        ));
+    }
+
+    let file = File::open(&candidate_path)
+        .map_err(|_| format!("Cannot open rule pattern file. [file:{filename}]"))?;
+    let mut contents = String::new();
+    let mut limited_reader = file.take((MAX_RULE_PATTERN_FILE_BYTES + 1) as u64);
+    limited_reader
+        .read_to_string(&mut contents)
+        .map_err(|_| format!("Cannot read rule pattern file as UTF-8. [file:{filename}]"))?;
+    parse_rule_pattern_lines(filename, &contents)
+}
+
+fn parse_rule_pattern_lines(filename: &str, contents: &str) -> Result<Nested<String>, String> {
+    if contents.len() > MAX_RULE_PATTERN_FILE_BYTES {
+        return Err(format!(
+            "Rule pattern file exceeds the {} byte limit. [file:{filename}]",
+            MAX_RULE_PATTERN_FILE_BYTES
+        ));
+    }
+
+    let mut patterns = Nested::new();
+    for (index, line) in contents.lines().enumerate() {
+        if index >= MAX_RULE_PATTERN_COUNT {
+            return Err(format!(
+                "Rule pattern file exceeds the {} pattern limit. [file:{filename}]",
+                MAX_RULE_PATTERN_COUNT
+            ));
+        }
+        if line.len() > MAX_RULE_PATTERN_BYTES {
+            return Err(format!(
+                "Rule pattern at line {} exceeds the {} byte limit. [file:{filename}]",
+                index + 1,
+                MAX_RULE_PATTERN_BYTES
+            ));
+        }
+        patterns.push(line.to_string());
+    }
+    Ok(patterns)
 }
 
 /// Converts a JSONL-format file into an iterator of serde_json Values, wrapping each line's
@@ -996,6 +1106,57 @@ mod tests {
         assert!(check_setting_path(dir.path(), "geoip_field_mapping.yaml", false).is_some());
         // The old extensionless lookup did not — this was the bug.
         assert!(check_setting_path(dir.path(), "geoip_field_mapping", false).is_none());
+    }
+
+    #[test]
+    fn test_rule_pattern_file_confines_paths_and_preserves_legacy_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_root = dir.path().join("rules/config");
+        std::fs::create_dir_all(config_root.join("regex")).unwrap();
+        std::fs::write(config_root.join("regex/patterns.txt"), "one\ntwo\n").unwrap();
+
+        let relative = super::read_rule_pattern_file(&config_root, "regex/patterns.txt").unwrap();
+        assert_eq!(
+            relative.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["one", "two"]
+        );
+        let legacy =
+            super::read_rule_pattern_file(&config_root, "./rules/config/regex/patterns.txt")
+                .unwrap();
+        assert_eq!(
+            legacy.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["one", "two"]
+        );
+
+        assert!(super::read_rule_pattern_file(&config_root, "/etc/passwd").is_err());
+        assert!(super::read_rule_pattern_file(&config_root, "../patterns.txt").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rule_pattern_file_rejects_symlink_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_root = dir.path().join("config");
+        std::fs::create_dir(&config_root).unwrap();
+        let outside_file = dir.path().join("outside.txt");
+        std::fs::write(&outside_file, "secret\n").unwrap();
+        std::os::unix::fs::symlink(&outside_file, config_root.join("escape.txt")).unwrap();
+
+        assert!(super::read_rule_pattern_file(&config_root, "escape.txt").is_err());
+    }
+
+    #[test]
+    fn test_rule_pattern_file_enforces_size_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_root = dir.path().join("config");
+        std::fs::create_dir(&config_root).unwrap();
+        std::fs::write(
+            config_root.join("oversized.txt"),
+            vec![b'a'; super::MAX_RULE_PATTERN_FILE_BYTES + 1],
+        )
+        .unwrap();
+
+        assert!(super::read_rule_pattern_file(&config_root, "oversized.txt").is_err());
     }
 
     #[test]

@@ -3,6 +3,7 @@ use nested::Nested;
 use std::cmp::PartialEq;
 use std::{
     fmt::Debug,
+    path::Path,
     sync::{Arc, Mutex},
     vec,
 };
@@ -264,7 +265,7 @@ impl DetectionNode {
         stored_static: &StoredStatic,
     ) -> Result<(), Vec<String>> {
         // Initialize selection nodes.
-        self.parse_name_to_selection(detection_yaml)?;
+        self.parse_name_to_selection(detection_yaml, &stored_static.config_path)?;
 
         // Get the value specified in timeframe.
         let timeframe = &detection_yaml["timeframe"].as_str();
@@ -333,7 +334,11 @@ impl DetectionNode {
 
     /// Parses every named selection under the detection node into a selection tree and stores it
     /// in name_to_selection.
-    fn parse_name_to_selection(&mut self, detection_yaml: &Yaml) -> Result<(), Vec<String>> {
+    fn parse_name_to_selection(
+        &mut self,
+        detection_yaml: &Yaml,
+        config_root: &Path,
+    ) -> Result<(), Vec<String>> {
         let detection_hash = detection_yaml.as_hash();
         if detection_hash.is_none() {
             return Result::Err(vec!["Detection node was not found.".to_string()]);
@@ -357,7 +362,7 @@ impl DetectionNode {
             let selection_node = self.parse_selection(&detection_hash[key]);
             if let Some(node) = selection_node {
                 let mut selection_node = node;
-                let init_result = selection_node.init();
+                let init_result = selection_node.init(config_root);
                 if let Err(err_detail) = init_result {
                     err_msgs.extend(err_detail);
                 } else {
@@ -486,7 +491,7 @@ pub(crate) mod tests {
     };
 
     fn create_dummy_stored_static() -> StoredStatic {
-        StoredStatic::create_static_data(Config {
+        let mut stored_static = StoredStatic::create_static_data(Config {
             action: Some(Action::DfirTimeline(DfirTimelineOption {
                 output_options: OutputOption {
                     min_level: "informational".to_string(),
@@ -496,7 +501,9 @@ pub(crate) mod tests {
                 ..Default::default()
             })),
             debug: false,
-        })
+        });
+        stored_static.config_path = "test_files/config".into();
+        stored_static
     }
 
     pub fn parse_rule_from_str(rule_str: &str) -> RuleNode {

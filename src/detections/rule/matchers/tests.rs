@@ -71,8 +71,8 @@ fn test_rule_parse() {
                     - ホスト アプリケーション
                 ImagePath:
                     min_length: 1234321
-                    regexes: test_files/config/regex/detectlist_suspicous_services.txt
-                    allowlist: test_files/config/regex/allowlist_legitimate_services.txt
+                    regexes: regex/detectlist_suspicous_services.txt
+                    allowlist: regex/allowlist_legitimate_services.txt
         falsepositives:
             - unknown
         level: medium
@@ -558,7 +558,7 @@ fn test_detect_regexes() {
             selection:
                 EventID: 4103
                 Channel:
-                    - allowlist: test_files/config/regex/allowlist_legitimate_services.txt
+                    - allowlist: regex/allowlist_legitimate_services.txt
         details: 'command=%CommandLine%'
         "#;
 
@@ -582,7 +582,7 @@ fn test_detect_allowlist() {
             selection:
                 EventID: 4103
                 Channel:
-                    - allowlist: test_files/config/regex/allowlist_legitimate_services.txt
+                    - allowlist: regex/allowlist_legitimate_services.txt
         details: 'command=%CommandLine%'
         "#;
 
@@ -606,7 +606,7 @@ fn test_detect_allowlist2() {
             selection:
                 EventID: 4103
                 Channel:
-                    - allowlist: test_files/config/regex/allowlist_legitimate_services.txt
+                    - allowlist: regex/allowlist_legitimate_services.txt
         details: 'command=%CommandLine%'
         "#;
 
